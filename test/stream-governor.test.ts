@@ -280,10 +280,10 @@ function sse(text: string, contentType = 'text/event-stream'): Response {
 }
 
 /** A harness whose base fetch replies from a queue, so each call's response can be scripted. */
-function scripted(options: { resumeTtlMs?: number; maxResumableIds?: number } = {}) {
+function scripted(options: { resumeTtlMs?: number } = {}) {
   let clock = 0;
   const sleeps: number[] = [];
-  const replies: Response[] = [];
+  const replies: Array<Response | Error> = [];
   const governor = new StreamGovernor('unit', {
     ...options,
     now: () => clock,
@@ -292,7 +292,11 @@ function scripted(options: { resumeTtlMs?: number; maxResumableIds?: number } = 
       clock += ms;
     },
   });
-  const fetch = governor.wrap(async () => replies.shift() ?? new Response(null, { status: 200 }));
+  const fetch = governor.wrap(async () => {
+    const reply = replies.shift() ?? new Response(null, { status: 200 });
+    if (reply instanceof Error) throw reply;
+    return reply;
+  });
   const get = (lastEventId?: string) =>
     fetch('http://x/mcp', { method: 'GET', headers: lastEventId ? { 'Last-Event-ID': lastEventId } : {} });
   const post = async (reply: Response) => {
@@ -327,15 +331,39 @@ test('a GET resuming a POST response is not delayed and does not touch the stand
   assert.equal(h.sleeps.at(-1), 8_000, 'the next standalone reopen is still throttled, from where it left off');
 });
 
-test('a resumable id is good for one GET only', async () => {
+test('a resume that makes no progress can be retried with the same id, a bounded number of times', async () => {
   const h = scripted();
   await h.shortStandaloneOpens(2);
   await h.post(sse('id: p1\ndata:\n\n'));
+  const before = h.sleeps.length;
+
+  // A heartbeat-only stream, a failed fetch, an error status, a non-stream reply: none carries a newer id.
+  h.replies.push(sse(': keep-alive\n\n'));
+  await (await h.get('p1')).text();
+  h.replies.push(new Error('socket hang up'));
+  await assert.rejects(h.get('p1'), /socket hang up/);
+  h.replies.push(new Response('busy', { status: 503 }));
   await h.get('p1');
+  await h.get('p1');
+  assert.equal(h.sleeps.length, before, 'four GETs with the same id pass undelayed');
+
+  h.advance(10);
+  await h.get('p1');
+  assert.equal(h.sleeps.length, before + 1, 'the fifth is treated as a standalone reopen');
+});
+
+test('a newer id on the resumed stream supersedes the id it was resumed from', async () => {
+  const h = scripted();
+  await h.shortStandaloneOpens(2);
+  await h.post(sse('id: p1\ndata:\n\n'));
+  h.replies.push(sse('id: p2\ndata: {}\n\n'));
+  await (await h.get('p1')).text();
+  assert.equal(h.governor.resumableIdCount, 1, 'p1 was replaced by p2');
+
   const before = h.sleeps.length;
   h.advance(10);
   await h.get('p1');
-  assert.equal(h.sleeps.length, before + 1, 'a second GET with the same id is a standalone reopen');
+  assert.equal(h.sleeps.length, before + 1, 'p1 no longer resumes anything');
 });
 
 test('a GET with a Last-Event-ID that no POST stream produced is throttled', async () => {
@@ -406,18 +434,30 @@ test('a resumable id expires', async () => {
   assert.equal(h.sleeps.length, before + 1);
 });
 
-test('the oldest resumable id is dropped when the limit is reached', async () => {
-  const h = scripted({ maxResumableIds: 2 });
-  await h.shortStandaloneOpens(2);
-  for (const id of ['p1', 'p2', 'p3']) await h.post(sse(`id: ${id}\ndata:\n\n`));
+test('a response still in flight is resumed undelayed however many other responses arrive', async () => {
+  const h = scripted();
+  await h.shortStandaloneOpens(4);
+  await h.post(sse('id: in-flight\ndata:\n\n'));
+  for (let i = 0; i < 1_000; i++) await h.post(sse(`id: other-${i}\ndata:\n\n`));
+  assert.equal(h.governor.resumableIdCount, 1_001);
 
-  const before = h.sleeps.length;
+  const before = [...h.sleeps];
+  await h.get('in-flight');
+  assert.deepEqual(h.sleeps, before, 'the resume must not sleep');
+
   h.advance(10);
-  await h.get('p1');
-  assert.equal(h.sleeps.length, before + 1, 'p1 was dropped');
-  await h.get('p2');
-  await h.get('p3');
-  assert.equal(h.sleeps.length, before + 1, 'p2 and p3 are still resumable');
+  await h.get();
+  assert.equal(h.sleeps.at(-1), 8_000, 'standalone reopens are still throttled');
+});
+
+test('expired resumable ids are released as new ones arrive', async () => {
+  const h = scripted({ resumeTtlMs: 1_000 });
+  for (let i = 0; i < 50; i++) await h.post(sse(`id: old-${i}\ndata:\n\n`));
+  assert.equal(h.governor.resumableIdCount, 50);
+
+  h.advance(1_000);
+  await h.post(sse('id: fresh\ndata:\n\n'));
+  assert.equal(h.governor.resumableIdCount, 1);
 });
 
 test('responses that are not event streams are returned untouched', async () => {

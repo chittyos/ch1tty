@@ -31,10 +31,16 @@ import { log } from './logger.js';
  * notes the last event id seen on every POST response stream, and lets through
  * undelayed a GET whose Last-Event-ID is one of those. The stream such a GET
  * returns is tracked the same way, so a response resumed more than once keeps
- * passing. Standalone streams are not tracked, so their reopens stay throttled.
+ * passing. A resume that makes no progress (the stream ends, or the fetch
+ * fails, before a newer event id arrives) is retried by the SDK with the same
+ * id, so one id is good for a few GETs, not one. Standalone streams are not
+ * tracked, so their reopens stay throttled.
  * This relies on event ids being unique across a session's streams, as the MCP
  * transport specification asks; a backend that reuses ids could let a
- * standalone reopen through unthrottled, once per reused id.
+ * standalone reopen through unthrottled, a few times per reused id. That is
+ * why the number of GETs per id is capped and not unlimited. An id is kept
+ * for five minutes after it was last seen and is never dropped sooner, however
+ * many other responses arrive, so load cannot cause a resume to be throttled.
  */
 
 export type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
@@ -48,10 +54,20 @@ export interface StreamGovernorOptions {
   maxDelayMs?: number;
   /** Multiplier applied per consecutive short-lived stream. Default 2. */
   growFactor?: number;
-  /** How long a POST stream's last event id stays valid for an undelayed resume. Default 5 min. */
+  /**
+   * How long a response stream's last event id stays valid for an undelayed
+   * resume. Default 5 min. This is the only thing that removes an unused id:
+   * there is no count limit, because dropping an id early would throttle the
+   * resume of a response that is still in flight.
+   */
   resumeTtlMs?: number;
-  /** Most resumable ids remembered at once; the oldest is dropped first. Default 256. */
-  maxResumableIds?: number;
+  /**
+   * How many GETs one response-stream id may pass undelayed before a newer id
+   * supersedes it. More than one, so a resume that made no progress can be
+   * retried; capped, so a backend that reuses ids cannot defeat the throttle.
+   * Default 4.
+   */
+  maxResumeAttempts?: number;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal | null) => Promise<void>;
 }
@@ -62,7 +78,7 @@ const DEFAULTS = {
   maxDelayMs: 60_000,
   growFactor: 2,
   resumeTtlMs: 300_000,
-  maxResumableIds: 256,
+  maxResumeAttempts: 4,
 };
 
 /** Resolves after `ms`, or rejects as soon as `signal` aborts. */
@@ -95,14 +111,18 @@ export class StreamGovernor {
   private readonly maxDelayMs: number;
   private readonly growFactor: number;
   private readonly resumeTtlMs: number;
-  private readonly maxResumableIds: number;
+  private readonly maxResumeAttempts: number;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal | null) => Promise<void>;
 
   private lastOpenAt: number | undefined;
   private shortStreak = 0;
-  /** Last event id of each tracked response stream, mapped to when it stops being valid. */
-  private readonly resumable = new Map<string, number>();
+  /**
+   * Last event id of each tracked response stream, with when it stops being valid
+   * and how many GETs have used it. Every entry gets the same lifetime, so
+   * insertion order is expiry order.
+   */
+  private readonly resumable = new Map<string, { expiresAt: number; attempts: number }>();
 
   constructor(
     private readonly serverId: string,
@@ -113,7 +133,7 @@ export class StreamGovernor {
     this.maxDelayMs = options.maxDelayMs ?? DEFAULTS.maxDelayMs;
     this.growFactor = options.growFactor ?? DEFAULTS.growFactor;
     this.resumeTtlMs = options.resumeTtlMs ?? DEFAULTS.resumeTtlMs;
-    this.maxResumableIds = options.maxResumableIds ?? DEFAULTS.maxResumableIds;
+    this.maxResumeAttempts = options.maxResumeAttempts ?? DEFAULTS.maxResumeAttempts;
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? abortableSleep;
   }
@@ -149,36 +169,52 @@ export class StreamGovernor {
     return this.shortStreak;
   }
 
-  /** True, once, if `lastEventId` is the last id seen on a tracked response stream. */
+  /**
+   * True if `lastEventId` is the last id seen on a tracked response stream and
+   * has attempts left. The id is not removed here: it goes when the resumed
+   * stream reports a newer id, or when it expires.
+   */
   private takeResumable(lastEventId: string): boolean {
-    const expiresAt = this.resumable.get(lastEventId);
-    if (expiresAt === undefined) return false;
-    this.resumable.delete(lastEventId);
-    return this.now() < expiresAt;
+    const entry = this.resumable.get(lastEventId);
+    if (entry === undefined) return false;
+    if (this.now() >= entry.expiresAt) {
+      this.resumable.delete(lastEventId);
+      return false;
+    }
+    entry.attempts += 1;
+    return entry.attempts <= this.maxResumeAttempts;
   }
 
   private rememberResumable(id: string, previous: string | undefined): void {
     if (previous !== undefined) this.resumable.delete(previous);
     this.resumable.delete(id);
-    this.resumable.set(id, this.now() + this.resumeTtlMs);
-    if (this.resumable.size > this.maxResumableIds) {
-      // Map iterates in insertion order, so the first key is the oldest.
-      this.resumable.delete(this.resumable.keys().next().value as string);
+    const now = this.now();
+    // Drop expired ids from the front; the map is in expiry order.
+    for (const [oldId, entry] of this.resumable) {
+      if (now < entry.expiresAt) break;
+      this.resumable.delete(oldId);
     }
+    this.resumable.set(id, { expiresAt: now + this.resumeTtlMs, attempts: 0 });
+  }
+
+  /** Response-stream ids currently held for an undelayed resume. Exposed for status and tests. */
+  get resumableIdCount(): number {
+    return this.resumable.size;
   }
 
   /**
    * If `response` is an event stream, returns an equivalent response whose body
    * is passed through unchanged while its event ids are noted. Anything else is
-   * returned as is.
+   * returned as is. `resumedFrom` is the id a resume GET was sent with: the first
+   * newer id on the stream supersedes it.
    */
-  private trackResumable(response: Response): Response {
+  private trackResumable(response: Response, resumedFrom?: string): Response {
     const contentType = response.headers.get('content-type') ?? '';
     if (!response.body || !contentType.includes('text/event-stream')) return response;
 
     const decoder = new TextDecoder();
     let partialLine = '';
-    let lastId: string | undefined;
+    let lastId = resumedFrom;
     const noteLine = (line: string): void => {
       if (line !== 'id' && !line.startsWith('id:')) return;
       const value = line.slice(3).replace(/^ /, '');
@@ -214,7 +250,7 @@ export class StreamGovernor {
 
       const lastEventId = new Headers(init?.headers).get('last-event-id');
       if (lastEventId !== null && this.takeResumable(lastEventId)) {
-        return this.trackResumable(await baseFetch(url, init));
+        return this.trackResumable(await baseFetch(url, init), lastEventId);
       }
 
       const delay = this.nextDelayMs();
