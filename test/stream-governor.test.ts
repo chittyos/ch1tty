@@ -175,3 +175,262 @@ test('abortableSleep resolves, and rejects for an already-aborted signal', async
   await abortableSleep(1, new AbortController().signal);
   await assert.rejects(abortableSleep(60_000, AbortSignal.abort(new Error('gone'))), /gone/);
 });
+
+// ---------------------------------------------------------------------------
+// Resumed POST responses: a GET that finishes a tool call must not wait behind
+// the standalone reopen throttle.
+// ---------------------------------------------------------------------------
+
+/**
+ * Like the fixture above, but `tools/list` is answered with an event stream
+ * that sends only a priming event and closes. The result is delivered on the
+ * GET that resumes it (Last-Event-ID = the priming id). Standalone GETs still
+ * close at once.
+ */
+function startResumingFixture(): Promise<{ url: string; resumes: () => number; close: () => Promise<void> }> {
+  let resumes = 0;
+  const pending = new Map<string, number>();
+  let seq = 0;
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET') {
+      const lastEventId = req.headers['last-event-id'];
+      const requestId = typeof lastEventId === 'string' ? pending.get(lastEventId) : undefined;
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (requestId !== undefined) {
+        resumes += 1;
+        pending.delete(lastEventId as string);
+        const message = JSON.stringify({ jsonrpc: '2.0', id: requestId, result: { tools: [] } });
+        res.end(`id: done-${requestId}\ndata: ${message}\n\n`);
+        return;
+      }
+      res.end('retry: 10\n\n');
+      return;
+    }
+    let body = '';
+    req.on('data', (chunk) => (body += chunk));
+    req.on('end', () => {
+      const msg = JSON.parse(body) as { id?: number; method: string };
+      if (msg.id === undefined) {
+        res.writeHead(202).end();
+        return;
+      }
+      if (msg.method === 'initialize') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '0' } },
+          }),
+        );
+        return;
+      }
+      const primingId = `prime-${++seq}`;
+      pending.set(primingId, msg.id);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(`id: ${primingId}\nretry: 10\ndata:\n\n`);
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address() as AddressInfo;
+      resolve({
+        url: `http://127.0.0.1:${port}/mcp`,
+        resumes: () => resumes,
+        close: () =>
+          new Promise<void>((done) => {
+            server.closeAllConnections();
+            server.close(() => done());
+          }),
+      });
+    });
+  });
+}
+
+test('RemoteProxy finishes a resumed tool-list response without waiting on the reopen throttle', async () => {
+  const fixture = await startResumingFixture();
+  const proxy = new RemoteProxy();
+  try {
+    proxy.registerServer({
+      id: 'resuming',
+      name: 'Resuming',
+      type: 'remote',
+      access: 'read',
+      category: 'code',
+      endpoint: fixture.url,
+    });
+    // Connecting opens the standalone stream, which closes at once, so the
+    // governor is already counting short-lived streams when the tool-list
+    // response is resumed a few milliseconds later.
+    const started = Date.now();
+    await proxy.listTools('resuming');
+    const elapsed = Date.now() - started;
+
+    assert.equal(fixture.resumes(), 1, 'the tool-list response must have been resumed over GET');
+    // Treated as a standalone reopen, this resume would wait 1s or more.
+    assert.ok(elapsed < 800, `resumed tool-list took ${elapsed}ms`);
+  } finally {
+    await proxy.shutdown();
+    await fixture.close();
+  }
+});
+
+function sse(text: string, contentType = 'text/event-stream'): Response {
+  return new Response(text, { status: 200, headers: { 'Content-Type': contentType } });
+}
+
+/** A harness whose base fetch replies from a queue, so each call's response can be scripted. */
+function scripted(options: { resumeTtlMs?: number; maxResumableIds?: number } = {}) {
+  let clock = 0;
+  const sleeps: number[] = [];
+  const replies: Response[] = [];
+  const governor = new StreamGovernor('unit', {
+    ...options,
+    now: () => clock,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      clock += ms;
+    },
+  });
+  const fetch = governor.wrap(async () => replies.shift() ?? new Response(null, { status: 200 }));
+  const get = (lastEventId?: string) =>
+    fetch('http://x/mcp', { method: 'GET', headers: lastEventId ? { 'Last-Event-ID': lastEventId } : {} });
+  const post = async (reply: Response) => {
+    replies.push(reply);
+    const res = await fetch('http://x/mcp', { method: 'POST', body: '{}' });
+    return { res, text: await res.text() };
+  };
+  /** Drive the standalone throttle up: `n` short-lived standalone opens. */
+  const shortStandaloneOpens = async (n: number) => {
+    for (let i = 0; i < n; i++) {
+      await get();
+      clock += 10;
+    }
+  };
+  return { governor, get, post, replies, sleeps, shortStandaloneOpens, advance: (ms: number) => (clock += ms) };
+}
+
+test('a GET resuming a POST response is not delayed and does not touch the standalone streak', async () => {
+  const h = scripted();
+  await h.shortStandaloneOpens(4); // sleeps 1s, 2s, 4s
+  const { text } = await h.post(sse('id: p1\ndata:\n\n'));
+  assert.equal(text, 'id: p1\ndata:\n\n', 'the response body must pass through unchanged');
+
+  const before = [...h.sleeps];
+  const streak = h.governor.consecutiveShortStreams;
+  await h.get('p1');
+  assert.deepEqual(h.sleeps, before, 'the resume must not sleep');
+  assert.equal(h.governor.consecutiveShortStreams, streak);
+
+  h.advance(10);
+  await h.get();
+  assert.equal(h.sleeps.at(-1), 8_000, 'the next standalone reopen is still throttled, from where it left off');
+});
+
+test('a resumable id is good for one GET only', async () => {
+  const h = scripted();
+  await h.shortStandaloneOpens(2);
+  await h.post(sse('id: p1\ndata:\n\n'));
+  await h.get('p1');
+  const before = h.sleeps.length;
+  h.advance(10);
+  await h.get('p1');
+  assert.equal(h.sleeps.length, before + 1, 'a second GET with the same id is a standalone reopen');
+});
+
+test('a GET with a Last-Event-ID that no POST stream produced is throttled', async () => {
+  const h = scripted();
+  await h.shortStandaloneOpens(2);
+  const before = h.sleeps.length;
+  await h.get('standalone-7');
+  assert.equal(h.sleeps.length, before + 1);
+});
+
+test('a response resumed more than once keeps passing', async () => {
+  const h = scripted();
+  await h.shortStandaloneOpens(3);
+  await h.post(sse('id: p1\ndata:\n\n'));
+  const before = [...h.sleeps];
+
+  h.replies.push(sse('id: p2\ndata:\n\n')); // the resumed stream closes again before the result
+  await (await h.get('p1')).text();
+  await h.get('p2');
+  assert.deepEqual(h.sleeps, before);
+});
+
+test('only the last id of a stream is resumable, across chunk and line-ending boundaries', async () => {
+  const h = scripted();
+  await h.shortStandaloneOpens(2);
+  const encoder = new TextEncoder();
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const part of ['id: a\r\ndata: 1\r\n\r\ni', 'd:b\rdata: 2\r\r', 'id: c\n\n']) controller.enqueue(encoder.encode(part));
+      controller.close();
+    },
+  });
+  await h.post(new Response(body, { status: 200, headers: { 'Content-Type': 'text/event-stream; charset=utf-8' } }));
+
+  const before = h.sleeps.length;
+  h.advance(10);
+  await h.get('a');
+  h.advance(10);
+  await h.get('b');
+  assert.equal(h.sleeps.length, before + 2, 'earlier ids of the stream are not resumable');
+  h.advance(10);
+  await h.get('c');
+  assert.equal(h.sleeps.length, before + 2, 'the last id is');
+});
+
+test('an empty id line clears the stream id, and an id containing NUL is ignored', async () => {
+  const h = scripted();
+  await h.shortStandaloneOpens(2);
+  await h.post(sse('id: p1\ndata: x\n\nid\ndata: y\n\n'));
+  await h.post(sse('id: q1\ndata: x\n\nid: bad\0id\ndata: y\n\n'));
+
+  const before = h.sleeps.length;
+  h.advance(10);
+  await h.get('p1');
+  assert.equal(h.sleeps.length, before + 1, 'p1 was cleared by the empty id');
+  h.advance(10);
+  await h.get('q1');
+  assert.equal(h.sleeps.length, before + 1, 'q1 stays the last id; the NUL id was ignored');
+});
+
+test('a resumable id expires', async () => {
+  const h = scripted({ resumeTtlMs: 1_000 });
+  await h.shortStandaloneOpens(2);
+  await h.post(sse('id: p1\ndata:\n\n'));
+  h.advance(1_000);
+  const before = h.sleeps.length;
+  await h.get('p1');
+  assert.equal(h.sleeps.length, before + 1);
+});
+
+test('the oldest resumable id is dropped when the limit is reached', async () => {
+  const h = scripted({ maxResumableIds: 2 });
+  await h.shortStandaloneOpens(2);
+  for (const id of ['p1', 'p2', 'p3']) await h.post(sse(`id: ${id}\ndata:\n\n`));
+
+  const before = h.sleeps.length;
+  h.advance(10);
+  await h.get('p1');
+  assert.equal(h.sleeps.length, before + 1, 'p1 was dropped');
+  await h.get('p2');
+  await h.get('p3');
+  assert.equal(h.sleeps.length, before + 1, 'p2 and p3 are still resumable');
+});
+
+test('responses that are not event streams are returned untouched', async () => {
+  const h = scripted();
+  const json = sse('{"id":"not-an-event-id"}', 'application/json');
+  const { res } = await h.post(json);
+  assert.equal(res, json);
+
+  const empty = new Response(null, { status: 202 });
+  const second = await h.post(empty);
+  assert.equal(second.res, empty);
+
+  const noBody = new Response(null, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+  const third = await h.post(noBody);
+  assert.equal(third.res, noBody);
+});
